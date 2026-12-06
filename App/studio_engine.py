@@ -129,6 +129,15 @@ def load_model(profile, path, device, denoise=1.0):
     return model.eval().to(device)
 
 
+def write_large_preview(image, output_path):
+    """Keep the original export intact and render a bounded preview for the UI."""
+    from PIL import Image
+    if image.width * image.height <= 32_000_000:
+        return
+    image.thumbnail((4096, 4096), Image.Resampling.LANCZOS)
+    image.save(output_path.with_suffix(output_path.suffix + ".preview.png"), format="PNG")
+
+
 def enhance(files, profile, scale, fmt, device, folder, progress, check, completed, denoise=1.0, face_enhance=False, tree=False):
     import torch
     import numpy as np
@@ -206,6 +215,7 @@ def enhance(files, profile, scale, fmt, device, folder, progress, check, complet
                     break
                 except FileExistsError:
                     number += 1
+            write_large_preview(result, path)
             completed(source, path)
         finally:
             stage.unlink(missing_ok=True)

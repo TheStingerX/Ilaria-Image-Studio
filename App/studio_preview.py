@@ -63,6 +63,10 @@ class Comparison(QWidget):
 
     def load(self, i, full):
         path = self.signature[i][0]
+        if i == 1:
+            proxy = path.with_suffix(path.suffix + '.preview.png')
+            if proxy.is_file():
+                path = proxy
         try:
             self.images[i] = preview_image(path, full)
             self.full[i] = full
