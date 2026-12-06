@@ -5,6 +5,7 @@ from PySide6.QtCore import QThread, Qt, Signal, QUrl, QSize, QPropertyAnimation,
 from PySide6.QtGui import QCursor, QPixmap, QIcon, QImageReader, QDesktopServices
 from PySide6.QtWidgets import (QApplication, QCheckBox, QSlider, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QListWidget, QListView, QMainWindow, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 from studio_preview import Comparison
+from studio_raw import RAW_EXT
 from PySide6.QtCore import QStandardPaths, QSaveFile, QIODevice
 from studio_engine import CV_MODELS, MODELS, download, enhance
 
@@ -206,7 +207,10 @@ class Studio(QMainWindow):
         selectors.addWidget(self.device, 1, 2)
         options = QHBoxLayout()
         config.addLayout(options)
-        self.faces = QCheckBox("Restore faces (GFPGAN 1.3)")
+        self.tree = QCheckBox("Reduce noise (TreeNetDenoiseHeavy)")
+        self.tree.setToolTip("Denoise before upscaling. Rendered images use an experimental RGB conversion.")
+        config.addWidget(self.tree)
+        self.faces = QCheckBox("Restore faces (GFPGAN 1.4)")
         options.addWidget(self.faces)
         self.denoise_label = label("Denoise", "muted")
         options.addWidget(self.denoise_label)
@@ -246,6 +250,7 @@ class Studio(QMainWindow):
         self.status = label("Open an image to begin.", "muted")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self.tree.toggled.connect(self.refresh)
         self.faces.toggled.connect(self.refresh)
         self.denoise.valueChanged.connect(self.refresh)
         self.engine.currentTextChanged.connect(self.model_changed)
@@ -303,7 +308,7 @@ class Studio(QMainWindow):
 
     def key(self, source):
         return (source, self.engine.currentText(), self.scale.currentText(), self.format.currentText(),
-                self.strength(), self.faces.isChecked())
+                self.strength(), self.faces.isChecked(), self.tree.isChecked())
 
     def strength(self):
         return self.denoise.value()/10 if self.engine.currentText() == "Photos" else 1.0
@@ -311,7 +316,7 @@ class Studio(QMainWindow):
     def refresh(self, *_):
         from studio_engine import checkpoint, missing_weights
         profile = self.engine.currentText()
-        missing = missing_weights(profile, self.strength(), self.faces.isChecked())
+        missing = missing_weights(profile, self.strength(), self.faces.isChecked(), self.tree.isChecked())
         ready = not missing
         idle = self.worker is None
         self.denoise_label.setText(f"Denoise {self.strength():.1f}")
@@ -319,7 +324,8 @@ class Studio(QMainWindow):
         self.denoise.setVisible(profile == "Photos")
         self.denoise.setEnabled(idle)
         self.faces.setEnabled(idle)
-        self.engine_description.setText("Original on the left · Enhanced on the right · Drag to compare")
+        self.tree.setEnabled(idle)
+        self.engine_description.setText("Original left · Result right · Drag to compare · Scroll to zoom · Right-drag to pan · Double-click to fit")
         self.weights.setText(checkpoint(profile).name if ready else "Download required: " + ", ".join(p.name for p in missing))
         self.get_model.setVisible(not ready)
         self.get_model.setEnabled(idle and not ready)
@@ -339,7 +345,7 @@ class Studio(QMainWindow):
             return
         for raw in paths:
             path = Path(raw).resolve()
-            if path.is_file() and path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"):
+            if path.is_file() and path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff") + RAW_EXT:
                 self.source = path
                 self.filename.setText(path.name)
                 self.filename.setToolTip(str(path))
@@ -356,7 +362,7 @@ class Studio(QMainWindow):
         event.acceptProposedAction()
 
     def choose_image(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Open image", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff)")
+        path, _ = QFileDialog.getOpenFileName(self, "Open image", "", "Images (*.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff " + " ".join("*"+ext for ext in RAW_EXT) + ")")
         if path:
             self.add_files([path])
 
@@ -364,7 +370,7 @@ class Studio(QMainWindow):
         files = [self.source] if self.source else []
         self.worker = Job(downloading, files, self.engine.currentText(), int(self.scale.currentText()[0]),
                           self.format.currentText(), self.device.currentData(), Path(self.previews.name),
-                          denoise=self.strength(), face_enhance=self.faces.isChecked())
+                          denoise=self.strength(), face_enhance=self.faces.isChecked(), tree=self.tree.isChecked())
         self.worker.progress.connect(self.bar.setValue)
         self.worker.message.connect(self.status.setText)
         self.worker.result.connect(self.record)
@@ -402,11 +408,12 @@ class Job(QThread):
     message = Signal(str)
     result = Signal(object, object)
 
-    def __init__(self, downloading, *args, denoise, face_enhance):
+    def __init__(self, downloading, *args, denoise, face_enhance, tree):
         super().__init__()
         self.downloading = downloading
         self.args = args
         self.denoise = denoise
+        self.tree = tree
         self.face_enhance = face_enhance
 
     def check(self):
@@ -416,10 +423,10 @@ class Job(QThread):
     def run(self):
         try:
             if self.downloading:
-                download(self.args[1], self.progress.emit, self.check, self.denoise, self.face_enhance)
+                download(self.args[1], self.progress.emit, self.check, self.denoise, self.face_enhance, self.tree)
                 message = "Checkpoint ready."
             else:
-                enhance(*self.args, self.progress.emit, self.check, self.result.emit, self.denoise, self.face_enhance)
+                enhance(*self.args, self.progress.emit, self.check, self.result.emit, self.denoise, self.face_enhance, self.tree)
                 message = "Preview ready. Click Save… to export."
             self.progress.emit(100)
             self.message.emit(message)

@@ -26,7 +26,7 @@ def restore_faces(source, background, scale, device, check):
     providers = ["CPUExecutionProvider"]
     if device == "CUDA" and "CUDAExecutionProvider" in ort.get_available_providers():
         providers.insert(0, "CUDAExecutionProvider")
-    session = ort.InferenceSession(str(assets / "gfpgan_1.3.onnx"), providers=providers)
+    session = ort.InferenceSession(str(assets / "gfpgan_1.4.onnx"), providers=providers)
     template = np.float32([[192.98138,239.94708],[318.90277,240.1936],[256.63416,314.01935],
                            [201.26117,371.41043],[313.08905,371.15118]])
     canvas = np.array(background)

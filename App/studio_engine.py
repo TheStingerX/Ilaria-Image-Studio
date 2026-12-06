@@ -3,6 +3,7 @@ from tempfile import NamedTemporaryFile
 from urllib.request import urlopen
 import os
 import sys
+from studio_raw import RAW_EXT, WEIGHT, URL
 
 MODELS = {
     "Photos": ("realesr-general-x4v3", 32, "v0.2.5.0"),
@@ -52,28 +53,31 @@ def checkpoint(profile):
 
 
 EXTRA_URLS = {
+    WEIGHT: URL,
     "yunet.onnx": "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
-    "gfpgan_1.3.onnx": "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gfpgan_1.3.onnx",
+    "gfpgan_1.4.onnx": "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gfpgan_1.4.onnx",
     "realesr-general-wdn-x4v3.pth": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-wdn-x4v3.pth",
 }
 
 
-def missing_weights(profile, denoise=1.0, face_enhance=False):
+def missing_weights(profile, denoise=1.0, face_enhance=False, tree=False):
     paths = [checkpoint(profile)]
     if profile == "Photos" and denoise != 1:
         paths.append(paths[0].with_name("realesr-general-wdn-x4v3.pth"))
     if face_enhance:
-        paths.extend(paths[0].with_name(name) for name in ("yunet.onnx", "gfpgan_1.3.onnx"))
+        paths.extend(paths[0].with_name(name) for name in ("yunet.onnx", "gfpgan_1.4.onnx"))
+    if tree:
+        paths.append(paths[0].with_name(WEIGHT))
     return [path for path in paths if not path.is_file() or path.stat().st_size == 0]
 
 
-def download(profile, progress, check, denoise=1.0, face_enhance=False):
+def download(profile, progress, check, denoise=1.0, face_enhance=False, tree=False):
     name, _, release = MODELS[profile]
     primary_url = f"https://github.com/xinntao/Real-ESRGAN/releases/download/{release}/{name}.pth"
     if profile in CV_MODELS:
         _, _, filename, repo = CV_MODELS[profile]
         primary_url = f"https://raw.githubusercontent.com/{repo}/{filename}"
-    for path in missing_weights(profile, denoise, face_enhance):
+    for path in missing_weights(profile, denoise, face_enhance, tree):
         check()
         path.parent.mkdir(parents=True, exist_ok=True)
         fetch_weight(profile, path, EXTRA_URLS.get(path.name, primary_url), progress, check)
@@ -92,6 +96,10 @@ def fetch_weight(profile, path, url, progress, check):
                     progress(min(99, stream.tell() * 100 // total))
         if total and partial.stat().st_size != total:
             raise OSError(f"Incomplete download: {path.name}")
+        if path.name == WEIGHT:
+            import hashlib
+            if hashlib.sha256(partial.read_bytes()).hexdigest() != "0074e2f7bec359c613305811c2c4e7123f738010fb3a98ce67044c48ecfc0129":
+                raise OSError("TreeNet checkpoint checksum mismatch.")
         if path == checkpoint(profile):
             load_model(profile, partial, "cpu")
         check()
@@ -121,7 +129,7 @@ def load_model(profile, path, device, denoise=1.0):
     return model.eval().to(device)
 
 
-def enhance(files, profile, scale, fmt, device, folder, progress, check, completed, denoise=1.0, face_enhance=False):
+def enhance(files, profile, scale, fmt, device, folder, progress, check, completed, denoise=1.0, face_enhance=False, tree=False):
     import torch
     import numpy as np
     from PIL import Image, ImageOps
@@ -133,12 +141,19 @@ def enhance(files, profile, scale, fmt, device, folder, progress, check, complet
         native = RRDB_MODELS[profile][1]
     for index, source in enumerate(files):
         check()
-        with Image.open(source) as raw:
-            if getattr(raw, "n_frames", 1) > 1:
-                raise ValueError(f"{source.name}: select a still image.")
-            frame = ImageOps.exif_transpose(raw).convert("RGBA")
+        if source.suffix.lower() in RAW_EXT:
+            from studio_raw import decode
+            frame = decode(source, tree, device, check).convert("RGBA")
+        else:
+            with Image.open(source) as raw:
+                if getattr(raw, "n_frames", 1) > 1:
+                    raise ValueError(f"{source.name}: select a still image.")
+                frame = ImageOps.exif_transpose(raw).convert("RGBA")
         w, h = frame.size
         rgb = frame.convert("RGB")
+        if tree and source.suffix.lower() not in RAW_EXT:
+            from studio_raw import denoise_rendered
+            rgb = denoise_rendered(frame, device, check)
         result = Image.new("RGB", (w * native, h * native))
         tile = 160
         for y in range(0, h, tile):
