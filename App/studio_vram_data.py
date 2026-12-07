@@ -31,5 +31,11 @@ PEAK_MIB.update({'ESPCN 2×': 184,
  'LapSRN 8×': 1207,
  'DDColor (Photos)': 3291,
  'DDColor Artistic (Vibrant / Illustrations)': 3291,
+ 'DeOldify Stable (Balanced / Landscapes)': 3275,
  'DeOldify Artistic (Vintage photos)': 3207,
- 'Manga Colorization v2 (Manga / Lineart)': 698})
+ 'Manga Colorization v2 (Manga / Lineart)': 698,
+ 'CodeFormer': 2152,
+ 'SCUNet': 491,
+ 'RMBG-1.4 FP16 (Fast / General)': 817,
+ 'ISNet General (Photos / Objects)': 980,
+ 'ISNet Anime (Anime / Illustrations)': 980})

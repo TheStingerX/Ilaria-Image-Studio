@@ -2,10 +2,27 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from urllib.request import Request, urlopen
 import os
+import shutil
 import sys
-from studio_colorize import COLORIZER_HASHES, COLORIZER_URLS, DEFAULT_COLORIZER, weight_name as colorizer_weight
-from studio_options import ModelOptions, ENCODING, FORMATS
+import threading
+from studio_bgremove import BG_HASHES, BG_MODELS, BG_URLS, DEFAULT_BG_MODEL, weight_name as bg_weight
+from studio_colorize import COLORIZER_HASHES, COLORIZERS, COLORIZER_URLS, DEFAULT_COLORIZER, weight_name as colorizer_weight
+from studio_dejpeg import DEJPEG_URL, DEJPEG_WEIGHT
+from studio_faces import DEFAULT_FACE_MODEL, FACE_HASHES, FACE_MODELS, FACE_URLS, weight_name as face_weight
+from studio_options import (DEFAULT_NAMING, ENCODING, FORMATS, TILE_SIZES,
+                            ExportOptions, ModelOptions, PostOptions, TargetSize,
+                            format_export_stem)
 from studio_raw import RAW_EXT, WEIGHT, URL
+
+ROOT = Path(__file__).resolve().parent
+CKPT_DIR = ROOT / "checkpoints"
+CUSTOM_DIR = CKPT_DIR / "custom"
+CUSTOM_EXT = (".pth", ".pt", ".safetensors", ".ckpt", ".onnx")
+CUSTOM_MODELS = {}
+_CUSTOM_META = {}  # title -> (scale, supports_half)
+_CACHE_LOCK = threading.Lock()
+_MODEL_CACHE = (None, None)
+_COLORIZER_CACHE = (None, None)
 
 MODELS = {
     "Photos": ("realesr-general-x4v3", 32, "v0.2.5.0"),
@@ -70,6 +87,43 @@ for family, scales, repo in (
         CV_MODELS[title] = (family.split("-")[0].lower(), factor, filename, repo)
         MODELS[title] = (filename[:-3], 0, "")
 
+MODEL_PURPOSES = {
+    "Photos": ("Photos · fast, denoise", "photo"),
+    "Anime / Cartoons": ("Anime / Cartoons · fast", "anime"),
+    ILLUSTRATION: ("Anime / Illustrations · balanced", "anime"),
+    "IllustrationJaNai V3 Detail · FDAT-M 2×": ("Anime / Art · detail, fast", "anime"),
+    "IllustrationJaNai V3 Detail · SPAN-S 2×": ("Anime / Art · detail, crisp", "anime"),
+    "IllustrationJaNai V3 Detail · DAT2 4×": ("Anime / Art · detail, high quality", "anime"),
+    "IllustrationJaNai V3 Detail · HAT-L 4×": ("Anime / Art · max detail, heavy", "anime"),
+    "IllustrationJaNai V3 Denoise · FDAT-M 2×": ("Anime / Art · denoise, fast", "anime"),
+    "IllustrationJaNai V3 Denoise · SPAN-S 2×": ("Anime / Art · denoise, clean", "anime"),
+    "IllustrationJaNai V3 Denoise · DAT2 4×": ("Anime / Art · denoise, high quality", "anime"),
+    "RealESRGAN_x4plus": ("Photos · detailed, sharp", "photo"),
+    "RealESRNet_x4plus": ("Photos · smooth, natural", "photo"),
+    "RealESRGAN_x4plus_anime_6B": ("Anime / Cartoons · clean lines", "anime"),
+    "RealESRGAN_x2plus": ("Photos · gentle 2×", "photo"),
+}
+_CV_FAMILY_PURPOSES = (
+    ("FSRCNN-small ", ("General / Photos · ultra-fast", "fast")),
+    ("FSRCNN ", ("General / Photos · very fast", "fast")),
+    ("ESPCN ", ("General / Photos · very fast", "fast")),
+    ("LapSRN ", ("General / Photos · lightweight", "fast")),
+)
+
+
+def model_purpose(profile):
+    """Return ``(label, kind)`` describing what an upscaler profile is best for, or None."""
+    hit = MODEL_PURPOSES.get(profile)
+    if hit is not None:
+        return hit
+    for prefix, info in _CV_FAMILY_PURPOSES:
+        if profile.startswith(prefix):
+            return info
+    custom_path = CUSTOM_MODELS.get(profile)
+    if custom_path is not None:
+        return ("Custom · ONNX", "custom") if custom_path.suffix.lower() == ".onnx" else ("Custom · Spandrel", "custom")
+    return None
+
 
 def cv_runtime():
     vendor = str(ROOT / "vendor")
@@ -104,54 +158,416 @@ def cv_network(profile, path, device="cpu"):
     return network
 
 
-ROOT = Path(__file__).resolve().parent
+def refresh_custom_models():
+    """Scan App/checkpoints/custom for user-supplied .pth/.safetensors/.onnx upscalers."""
+    for old in list(CUSTOM_MODELS):
+        MODELS.pop(old, None)
+    CUSTOM_MODELS.clear()
+    if not CUSTOM_DIR.is_dir():
+        return []
+    found = []
+    for path in sorted(CUSTOM_DIR.iterdir(), key=lambda p: p.name.lower()):
+        if path.is_file() and path.suffix.lower() in CUSTOM_EXT and path.stat().st_size > 0:
+            title = f"Custom · {path.stem}"
+            suffix = 2
+            while title in MODELS:
+                title = f"Custom · {path.stem} ({suffix})"
+                suffix += 1
+            CUSTOM_MODELS[title] = path
+            MODELS[title] = (path.stem, 0, "")
+            found.append(title)
+    return found
+
+
+def import_custom_model(source_path):
+    """Copy and validate a custom Spandrel (.pth/.safetensors) or ONNX model into checkpoints/custom."""
+    src = Path(source_path).resolve()
+    if not src.is_file() or src.suffix.lower() not in CUSTOM_EXT:
+        raise ValueError(f"Unsupported model file: {src.name} (expected {', '.join(CUSTOM_EXT)}).")
+    CUSTOM_DIR.mkdir(parents=True, exist_ok=True)
+    dest = CUSTOM_DIR / src.name
+    num = 2
+    while dest.exists() and dest.resolve() != src:
+        dest = CUSTOM_DIR / f"{src.stem}_{num}{src.suffix}"
+        num += 1
+    copied = dest.resolve() != src
+    if copied:
+        shutil.copy2(src, dest)
+    temp_title = f"__validate__{dest.name}"
+    CUSTOM_MODELS[temp_title] = dest
+    try:
+        model = load_model(temp_title, dest, "cpu")
+        del model
+    except Exception as exc:
+        if copied:
+            dest.unlink(missing_ok=True)
+        raise ValueError(f"Could not load {src.name}: {exc}") from exc
+    finally:
+        CUSTOM_MODELS.pop(temp_title, None)
+        _CUSTOM_META.pop(temp_title, None)
+    refresh_custom_models()
+    for title, path in CUSTOM_MODELS.items():
+        if path.resolve() == dest.resolve():
+            return title
+    return f"Custom · {dest.stem}"
+
+
+class _OnnxUpscaler:
+    """Thin wrapper for arbitrary custom ONNX image-to-image/upscaler models."""
+
+    def __init__(self, session, scale=4):
+        self.session = session
+        inp = session.get_inputs()[0]
+        self.input_name = inp.name
+        self.is_fp16 = "float16" in inp.type
+        self.scale = scale
+
+
+def _ensure_spandrel():
+    portable = ROOT / "hat_dependencies"
+    if portable.is_dir() and str(portable) not in sys.path:
+        sys.path.insert(0, str(portable))
+    from spandrel import ModelLoader
+    return ModelLoader
+
+
+def _probe_onnx_scale(session):
+    import numpy as np
+    inp = session.get_inputs()[0]
+    dtype = np.float16 if "float16" in inp.type else np.float32
+    shape = inp.shape
+    candidates = [(32, 32), (64, 64), (16, 16)]
+    if len(shape) == 4 and isinstance(shape[2], int) and isinstance(shape[3], int):
+        candidates = [(shape[2], shape[3])]
+    for h, w in candidates:
+        try:
+            dummy = np.zeros((1, 3, h, w), dtype=dtype)
+            out = session.run(None, {inp.name: dummy})[0]
+            if out.ndim == 4 and out.shape[2] >= h and out.shape[2] % h == 0:
+                return max(1, int(out.shape[2] // h))
+        except Exception:
+            continue
+    return 4
+
+
+def native_scale(profile):
+    if profile in CUSTOM_MODELS:
+        if profile in _CUSTOM_META:
+            return _CUSTOM_META[profile][0]
+        return 4
+    if profile in CV_MODELS:
+        return CV_MODELS[profile][1]
+    if profile in RRDB_MODELS:
+        return RRDB_MODELS[profile][1]
+    if profile == ILLUSTRATION:
+        return 2
+    if profile in JANAI_V3:
+        return JANAI_V3[profile][1]
+    return 4
+
+
+def is_fixed_scale(profile):
+    return profile in CV_MODELS or profile == ILLUSTRATION or profile in JANAI_V3
+
+
+def _clear_cuda_cache():
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
+def _evict_colorizer_cache():
+    global _COLORIZER_CACHE
+    with _CACHE_LOCK:
+        had = _COLORIZER_CACHE[1] is not None
+        _COLORIZER_CACHE = (None, None)
+    if had:
+        _clear_cuda_cache()
+
+
+def clear_model_cache():
+    """Release cached upscaler, colorizer, face-restoration, bg-removal, de-JPEG, and denoiser sessions."""
+    global _MODEL_CACHE, _COLORIZER_CACHE
+    with _CACHE_LOCK:
+        had = _MODEL_CACHE[1] is not None or _COLORIZER_CACHE[1] is not None
+        _MODEL_CACHE = (None, None)
+        _COLORIZER_CACHE = (None, None)
+    for mod_name in ("studio_faces", "studio_raw", "studio_bgremove", "studio_dejpeg"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None and hasattr(mod, "clear_cache"):
+            mod.clear_cache()
+    if had:
+        _clear_cuda_cache()
+
+
+refresh_custom_models()
+
+
+def _file_mtime(path):
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
+def _get_cached_model(profile, path, device, denoise, threads, use_half):
+    global _MODEL_CACHE
+    wdn_mtime = _file_mtime(path.with_name("realesr-general-wdn-x4v3.pth")) if (profile == "Photos" and denoise != 1) else None
+    key = (profile, str(path), _file_mtime(path), wdn_mtime, device.lower(), float(denoise), int(threads), bool(use_half))
+    with _CACHE_LOCK:
+        if _MODEL_CACHE[0] == key and _MODEL_CACHE[1] is not None:
+            return _MODEL_CACHE[1]
+        old = _MODEL_CACHE[1]
+        _MODEL_CACHE = (None, None)
+    if old is not None:
+        del old
+        _clear_cuda_cache()
+    model = load_model(profile, path, device.lower(), denoise, threads)
+    if use_half:
+        model.half()
+    with _CACHE_LOCK:
+        _MODEL_CACHE = (key, model)
+    return model
+
+
+def _get_cached_colorizer(name, device, threads):
+    global _COLORIZER_CACHE
+    path = ROOT / "checkpoints" / colorizer_weight(name)
+    key = (name, _file_mtime(path), device, int(threads))
+    with _CACHE_LOCK:
+        if _COLORIZER_CACHE[0] == key and _COLORIZER_CACHE[1] is not None:
+            return _COLORIZER_CACHE[1]
+        old = _COLORIZER_CACHE[1]
+        _COLORIZER_CACHE = (None, None)
+    if old is not None:
+        del old
+        _clear_cuda_cache()
+    from studio_colorize import load_colorizer
+    bundle = load_colorizer(name, device, threads)
+    with _CACHE_LOCK:
+        _COLORIZER_CACHE = (key, bundle)
+    return bundle
+
+
+def _available_ram_mib():
+    if sys.platform == "win32":
+        import ctypes
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_ulong),
+                ("dwMemoryLoad", ctypes.c_ulong),
+                ("ullTotalPhys", ctypes.c_ulonglong),
+                ("ullAvailPhys", ctypes.c_ulonglong),
+                ("ullTotalPageFile", ctypes.c_ulonglong),
+                ("ullAvailPageFile", ctypes.c_ulonglong),
+                ("ullTotalVirtual", ctypes.c_ulonglong),
+                ("ullAvailVirtual", ctypes.c_ulonglong),
+                ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+            ]
+        status = _MemoryStatusEx(dwLength=ctypes.sizeof(_MemoryStatusEx))
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return status.ullAvailPhys / (1024.0 * 1024.0)
+    return 8192.0
+
+
+def _is_oom_error(exc):
+    text = str(exc).lower()
+    return any(token in text for token in (
+        "out of memory",
+        "cudaerrormemoryallocation",
+        "failed to allocate memory",
+        "bfcarena",
+        "cublas_status_alloc_failed",
+        "cudnn_status_alloc_failed",
+    ))
+
+
+def choose_auto_tile(profile, device, w, h, padding, use_half=False, mirror=False):
+    """Pick a fast, memory-safe tile size from TILE_SIZES based on live free memory."""
+    from studio_vram_data import PEAK_MIB
+    is_transformer = profile in JANAI_V3 and ("_HAT_" in JANAI_V3[profile][0] or "_DAT2_" in JANAI_V3[profile][0])
+    is_medium = (profile in RRDB_MODELS or profile == ILLUSTRATION
+                 or (profile in JANAI_V3 and not is_transformer))
+    max_dim = max(1, int(w), int(h))
+
+    if device == "OpenCL":
+        cap = 384 if profile == "LapSRN 8×" else 512
+        return min(cap, next((t for t in TILE_SIZES if t >= max_dim), TILE_SIZES[-1]))
+
+    if device == "CPU":
+        avail = _available_ram_mib()
+        if is_transformer:
+            cap = 256 if avail >= 10240 else 160 if avail >= 6144 else 128
+        elif is_medium or profile == "LapSRN 8×":
+            cap = 384 if avail >= 10240 else 256 if avail >= 6144 else 160
+        else:
+            cap = 512 if avail >= 8192 else 384 if avail >= 4096 else 160
+        return min(cap, next((t for t in TILE_SIZES if t >= max_dim), TILE_SIZES[-1]))
+
+    # CUDA: estimate activation scaling from empirical RTX 4070 measurements (ref patch = 240x240).
+    free_mib = 4096.0
+    try:
+        import torch
+        if torch.cuda.is_available():
+            free_bytes, _ = torch.cuda.mem_get_info()
+            free_mib = free_bytes / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    budget_mib = max(128.0, free_mib * 0.72 - 512.0)
+    peak = float(PEAK_MIB.get(profile, 512))
+    if is_transformer:
+        ref_act, exponent, cap = max(600.0, peak * 0.85), 1.15, 512
+    elif is_medium:
+        ref_act, exponent, cap = max(180.0, peak * 0.65), 1.0, 768
+    else:
+        ref_act, exponent, cap = max(120.0, peak * 0.60), 1.0, 1024
+    if use_half:
+        ref_act *= 0.55
+    if mirror:
+        ref_act *= 1.15
+    ref_area = 240.0 * 240.0
+    chosen = TILE_SIZES[0]
+    for candidate in TILE_SIZES:
+        if candidate > cap:
+            break
+        # If the candidate already spans the entire image, no overlap padding is added at runtime.
+        eff_w = min(w, candidate + 2 * padding) if candidate < w else w
+        eff_h = min(h, candidate + 2 * padding) if candidate < h else h
+        ratio = max(1.0, (eff_w * eff_h) / ref_area)
+        est_mib = ref_act * (ratio ** exponent)
+        if est_mib <= budget_mib:
+            chosen = candidate
+            if candidate >= max_dim:
+                break
+        else:
+            break
+    return chosen
 
 
 def checkpoint(profile):
+    if profile in CUSTOM_MODELS:
+        return CUSTOM_MODELS[profile]
     if profile in JANAI_V3:
-        return ROOT / 'checkpoints' / JANAI_V3[profile][0]
+        return CKPT_DIR / JANAI_V3[profile][0]
     if profile == ILLUSTRATION:
-        return ROOT / "checkpoints" / ILLUSTRATION_FILE
+        return CKPT_DIR / ILLUSTRATION_FILE
     name = CV_MODELS[profile][2] if profile in CV_MODELS else MODELS[profile][0] + ".pth"
-    return ROOT / "checkpoints" / name
+    return CKPT_DIR / name
 
 
 EXTRA_URLS = {
     ILLUSTRATION_FILE: "https://github.com/komi-kun/komi-kun-upscale-models/releases/download/upscale-models-v1/" + ILLUSTRATION_FILE,
     WEIGHT: URL,
+    DEJPEG_WEIGHT: DEJPEG_URL,
     "yunet.onnx": "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
-    "gfpgan_1.4.onnx": "https://github.com/facefusion/facefusion-assets/releases/download/models-3.0.0/gfpgan_1.4.onnx",
     "realesr-general-wdn-x4v3.pth": "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesr-general-wdn-x4v3.pth",
+    **FACE_URLS,
     **COLORIZER_URLS,
+    **BG_URLS,
+}
+
+EXTRA_HASHES = {
+    WEIGHT: "0074e2f7bec359c613305811c2c4e7123f738010fb3a98ce67044c48ecfc0129",
+    **FACE_HASHES,
+    **COLORIZER_HASHES,
+    **BG_HASHES,
 }
 
 
-def missing_weights(profile, denoise=1.0, face_enhance=False, tree=False, colorize=False, colorize_model=DEFAULT_COLORIZER):
+def primary_weight_url(profile):
+    if profile in CUSTOM_MODELS:
+        return ""
+    if profile in CV_MODELS:
+        _, _, filename, repo = CV_MODELS[profile]
+        return f"https://raw.githubusercontent.com/{repo}/{filename}"
+    if profile in JANAI_V3:
+        variant = JANAI_V3[profile][2]
+        return f"https://github.com/the-database/MangaJaNai/releases/download/3.0.0/IllustrationJaNai_V3{variant}.zip"
+    if profile == ILLUSTRATION:
+        return EXTRA_URLS[ILLUSTRATION_FILE]
+    name, _, release = MODELS[profile]
+    return f"https://github.com/xinntao/Real-ESRGAN/releases/download/{release}/{name}.pth"
+
+
+def all_checkpoint_entries():
+    """Return metadata dicts describing every built-in, auxiliary, and custom checkpoint."""
+    entries = []
+    seen_paths = set()
+
+    def add(category, label, path, profile=None, url=""):
+        resolved = str(path.resolve()) if path.exists() else str(path)
+        if resolved in seen_paths:
+            return
+        seen_paths.add(resolved)
+        exists = path.is_file() and path.stat().st_size > 0
+        entries.append({
+            "category": category,
+            "label": label,
+            "filename": path.name,
+            "path": path,
+            "profile": profile,
+            "url": url,
+            "installed": exists,
+            "size": path.stat().st_size if exists else 0,
+            "custom": category == "Custom",
+        })
+
+    for profile in MODELS:
+        if profile in CUSTOM_MODELS:
+            add("Custom", profile.removeprefix("Custom · "), CUSTOM_MODELS[profile], profile, "")
+        else:
+            add("Upscaler", profile, checkpoint(profile), profile, primary_weight_url(profile))
+    add("Denoise / Cleanup", "Photos weak-denoise blend", CKPT_DIR / "realesr-general-wdn-x4v3.pth", None,
+        EXTRA_URLS["realesr-general-wdn-x4v3.pth"])
+    add("Denoise / Cleanup", "TreeNetDenoiseHeavy (RAW / RGB)", CKPT_DIR / WEIGHT, None, EXTRA_URLS[WEIGHT])
+    add("Denoise / Cleanup", "SCUNet Real GAN (1× De-JPEG)", CKPT_DIR / DEJPEG_WEIGHT, None, DEJPEG_URL)
+    add("Face restoration", "YuNet (face detector)", CKPT_DIR / "yunet.onnx", None, EXTRA_URLS["yunet.onnx"])
+    for fname, (fn, _, url, _) in FACE_MODELS.items():
+        add("Face restoration", fname, CKPT_DIR / fn, None, url)
+    for cname, (fn, _, _, url, _) in COLORIZERS.items():
+        add("Colorizer", cname, CKPT_DIR / fn, None, url)
+    for bname, (fn, _, _, _, url, _) in BG_MODELS.items():
+        add("Background removal", bname, CKPT_DIR / fn, None, url)
+    return entries
+
+
+def missing_weights(profile, denoise=1.0, face_enhance=False, tree=False,
+                    colorize=False, colorize_model=DEFAULT_COLORIZER,
+                    face_model=DEFAULT_FACE_MODEL, dejpeg=False,
+                    bg_remove=False, bg_model=DEFAULT_BG_MODEL):
     paths = [checkpoint(profile)]
     if profile == "Photos" and denoise != 1:
-        paths.append(paths[0].with_name("realesr-general-wdn-x4v3.pth"))
+        paths.append(CKPT_DIR / "realesr-general-wdn-x4v3.pth")
     if face_enhance:
-        paths.extend(paths[0].with_name(name) for name in ("yunet.onnx", "gfpgan_1.4.onnx"))
+        paths.append(CKPT_DIR / "yunet.onnx")
+        paths.append(CKPT_DIR / face_weight(face_model))
     if tree:
-        paths.append(paths[0].with_name(WEIGHT))
+        paths.append(CKPT_DIR / WEIGHT)
+    if dejpeg:
+        paths.append(CKPT_DIR / DEJPEG_WEIGHT)
     if colorize:
-        paths.append(paths[0].with_name(colorizer_weight(colorize_model)))
+        paths.append(CKPT_DIR / colorizer_weight(colorize_model))
+    if bg_remove:
+        paths.append(CKPT_DIR / bg_weight(bg_model))
     return [path for path in paths if not path.is_file() or path.stat().st_size == 0]
 
 
-def download(profile, progress, check, denoise=1.0, face_enhance=False, tree=False, colorize=False, colorize_model=DEFAULT_COLORIZER):
-    name, _, release = MODELS[profile]
-    primary_url = f"https://github.com/xinntao/Real-ESRGAN/releases/download/{release}/{name}.pth"
-    if profile in CV_MODELS:
-        _, _, filename, repo = CV_MODELS[profile]
-        primary_url = f"https://raw.githubusercontent.com/{repo}/{filename}"
-    if profile in JANAI_V3:
-        variant = JANAI_V3[profile][2]
-        primary_url = f"https://github.com/the-database/MangaJaNai/releases/download/3.0.0/IllustrationJaNai_V3{variant}.zip"
-    for path in missing_weights(profile, denoise, face_enhance, tree, colorize, colorize_model):
+def download(profile, progress, check, denoise=1.0, face_enhance=False, tree=False,
+             colorize=False, colorize_model=DEFAULT_COLORIZER,
+             face_model=DEFAULT_FACE_MODEL, dejpeg=False,
+             bg_remove=False, bg_model=DEFAULT_BG_MODEL):
+    primary_url = primary_weight_url(profile)
+    for path in missing_weights(profile, denoise, face_enhance, tree, colorize, colorize_model,
+                                face_model, dejpeg, bg_remove, bg_model):
         check()
+        url = EXTRA_URLS.get(path.name, primary_url)
+        if not url:
+            raise ValueError(f"Missing custom model file: {path.name}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        fetch_weight(profile, path, EXTRA_URLS.get(path.name, primary_url), progress, check)
+        fetch_weight(profile, path, url, progress, check)
 
 
 def _sha256_file(path, check):
@@ -168,8 +584,8 @@ def fetch_weight(profile, path, url, progress, check):
     with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
         partial = Path(tmp.name)
     try:
-        request = Request(url, headers={"User-Agent": "IlariaImageUpscaler/1.0"})
-        with urlopen(request, timeout=45) as response, partial.open("wb") as stream:
+        request = Request(url, headers={"User-Agent": "IlariaImageStudio/1.0"})
+        with urlopen(request, timeout=60) as response, partial.open("wb") as stream:
             total = int(response.headers.get("Content-Length", 0))
             while block := response.read(262144):
                 check()
@@ -178,7 +594,7 @@ def fetch_weight(profile, path, url, progress, check):
                     progress(min(99, stream.tell() * 100 // total))
         if total and partial.stat().st_size != total:
             raise OSError(f"Incomplete download: {path.name}")
-        if profile in JANAI_V3 and path == checkpoint(profile):
+        if profile and profile in JANAI_V3 and path == checkpoint(profile):
             filename, _, _, checksum = JANAI_V3[profile]
             import hashlib
             from tempfile import TemporaryDirectory
@@ -194,13 +610,10 @@ def fetch_weight(profile, path, url, progress, check):
                 if digest.hexdigest() != checksum:
                     raise OSError("IllustrationJaNai V3 checkpoint checksum mismatch.")
                 os.replace(extracted, partial)
-        if path.name == WEIGHT:
-            if _sha256_file(partial, check) != "0074e2f7bec359c613305811c2c4e7123f738010fb3a98ce67044c48ecfc0129":
-                raise OSError("TreeNet checkpoint checksum mismatch.")
-        if path.name in COLORIZER_HASHES:
-            if _sha256_file(partial, check) != COLORIZER_HASHES[path.name]:
-                raise OSError(f"Colorizer checkpoint checksum mismatch: {path.name}")
-        if path == checkpoint(profile):
+        if path.name in EXTRA_HASHES:
+            if _sha256_file(partial, check) != EXTRA_HASHES[path.name]:
+                raise OSError(f"Checkpoint checksum mismatch: {path.name}")
+        if profile and profile in MODELS and path == checkpoint(profile):
             load_model(profile, partial, "cpu")
         check()
         os.replace(partial, path)
@@ -209,15 +622,41 @@ def fetch_weight(profile, path, url, progress, check):
 
 
 def load_model(profile, path, device, denoise=1.0, threads=0):
+    if profile in CUSTOM_MODELS:
+        if path.suffix.lower() == ".onnx":
+            if device == "cuda":
+                try:
+                    import torch  # ensure bundled CUDA/cuDNN DLLs are registered
+                except ImportError:
+                    pass
+            import onnxruntime as ort
+            providers = ["CPUExecutionProvider"]
+            if device == "cuda" and "CUDAExecutionProvider" in ort.get_available_providers():
+                providers.insert(0, "CUDAExecutionProvider")
+            opts = ort.SessionOptions()
+            if threads > 0:
+                opts.intra_op_num_threads = threads
+            session = ort.InferenceSession(str(path), sess_options=opts, providers=providers)
+            sc = _probe_onnx_scale(session)
+            _CUSTOM_META[profile] = (sc, False)
+            return _OnnxUpscaler(session, sc)
+        ModelLoader = _ensure_spandrel()
+        descriptor = ModelLoader().load_from_file(str(path))
+        sc = max(1, int(getattr(descriptor, "scale", 4) or 4))
+        can_half = bool(getattr(descriptor, "supports_half", False))
+        _CUSTOM_META[profile] = (sc, can_half)
+        return descriptor.eval().to(device)
     if profile in JANAI_V3:
-        portable = ROOT / "hat_dependencies"
-        if portable.is_dir() and str(portable) not in sys.path:
-            sys.path.insert(0, str(portable))
+        ModelLoader = _ensure_spandrel()
         from safetensors.torch import load_file
-        from spandrel import ModelLoader
         descriptor = ModelLoader().load_from_state_dict(load_file(str(path)))
         return descriptor.eval().to(device)
     if profile == ILLUSTRATION:
+        if device == "cuda":
+            try:
+                import torch
+            except ImportError:
+                pass
         import onnxruntime as ort
         providers = ["CPUExecutionProvider"]
         if device == "cuda":
@@ -257,6 +696,12 @@ def write_large_preview(image, output_path):
 
 
 def supports_cuda_half(profile):
+    if profile in CUSTOM_MODELS:
+        if CUSTOM_MODELS[profile].suffix.lower() == ".onnx":
+            return False
+        if profile in _CUSTOM_META:
+            return _CUSTOM_META[profile][1]
+        return True
     if profile in JANAI_V3:
         filename = JANAI_V3[profile][0]
         return "_FDAT_" in filename or "_SPAN_" in filename
@@ -594,7 +1039,7 @@ def _infer_dual_bg_tile(patch, mask_patch, floor_patch, ceil_patch, inner_slice,
 def infer_patch(patch, profile, model, device, use_half, mirror):
     import numpy as np
     import torch
-    array = np.array(patch)
+    array = patch if isinstance(patch, np.ndarray) else np.asarray(patch)
     if profile == ILLUSTRATION:
         ph, pw = array.shape[:2]
         padded = np.pad(array, ((0, ph % 2), (0, pw % 2), (0, 0)), mode="edge")
@@ -604,83 +1049,225 @@ def infer_patch(patch, profile, model, device, use_half, mirror):
     elif profile in CV_MODELS:
         bgr = np.ascontiguousarray(array[:, :, ::-1])
         pixels = model.upsample(bgr)[:, :, ::-1]
+    elif isinstance(model, _OnnxUpscaler):
+        dtype = np.float16 if model.is_fp16 else np.float32
+        tensor = np.ascontiguousarray(array.transpose(2, 0, 1)[None], dtype=dtype) / dtype(255)
+        output = model.session.run(None, {model.input_name: tensor})[0][0]
+        pixels = (output.transpose(1, 2, 0).astype(np.float32).clip(0, 1) * 255).round().astype(np.uint8)
     else:
+        if not array.flags.writeable or not array.flags.c_contiguous:
+            array = np.ascontiguousarray(array).copy()
+        ph, pw = array.shape[:2]
         tensor = torch.from_numpy(array).permute(2, 0, 1).unsqueeze(0)
+        pad_h = pad_w = 0
+        req = getattr(model, "size_requirements", None)
+        if req is not None:
+            mult = max(1, int(getattr(req, "multiple_of", 1) or 1))
+            min_dim = max(1, int(getattr(req, "minimum", 1) or 1))
+            pad_h = max(min_dim - ph, (mult - ph % mult) % mult)
+            pad_w = max(min_dim - pw, (mult - pw % mult) % mult)
         with torch.inference_mode():
             tensor = tensor.to(device.lower(), dtype=torch.float16 if use_half else torch.float32).div_(255)
+            if pad_h or pad_w:
+                from torch.nn import functional as F
+                tensor = F.pad(tensor, (0, pad_w, 0, pad_h), mode="replicate")
             output = model(tensor)
             if mirror:
                 output = (output + model(tensor.flip(-1)).flip(-1)) * 0.5
+            if pad_h or pad_w:
+                sc = max(1, int(getattr(model, "scale", 1) or 1))
+                output = output[:, :, :ph * sc, :pw * sc]
         pixels = output[0].clamp(0, 1).mul(255).round().byte().permute(1, 2, 0).cpu().numpy()
     return pixels
 
 
-def _enhance_one(source, index, total, profile, model, native, scale, fmt, device, use_half,
-                 resize_filter, folder, progress, check, completed, face_enhance, tree, options,
-                 encoding, colorizer=None, color_strength=1.0):
-    from PIL import Image, ImageOps
-    if source.suffix.lower() in RAW_EXT:
-        from studio_raw import decode
-        frame = decode(source, tree, device, check).convert("RGBA")
+def _extract_metadata(raw):
+    meta = {}
+    icc = raw.info.get("icc_profile")
+    if isinstance(icc, (bytes, bytearray)) and icc:
+        meta["icc_profile"] = bytes(icc)
+    try:
+        exif = raw.getexif()
+        if exif:
+            exif[274] = 1  # Orientation already baked by exif_transpose
+            data = exif.tobytes()
+            if data:
+                meta["exif"] = data
+    except Exception:
+        pass
+    return meta
+
+
+def _apply_post(image, post, check):
+    if post is None or not post.is_active():
+        return image
+    from PIL import Image, ImageEnhance, ImageFilter
+    import numpy as np
+    out = image
+    if post.contrast != 100:
+        check()
+        out = ImageEnhance.Contrast(out).enhance(post.contrast / 100.0)
+    if post.saturation != 100:
+        check()
+        out = ImageEnhance.Color(out).enhance(post.saturation / 100.0)
+    if post.sharpen > 0:
+        check()
+        out = out.filter(ImageFilter.UnsharpMask(radius=1.2, percent=int(round(post.sharpen * 1.6)), threshold=2))
+    if post.grain > 0:
+        arr = np.array(out, dtype=np.uint8, copy=True)
+        h, w = arr.shape[:2]
+        sigma = float(post.grain) * 0.16
+        rng = np.random.default_rng((w * 73856093) ^ (h * 19349663) ^ int(post.grain))
+        strip = max(128, 4_000_000 // max(1, w))
+        for y in range(0, h, strip):
+            check()
+            y1 = min(h, y + strip)
+            noise = rng.normal(0.0, sigma, (y1 - y, w, 1)).astype(np.float32)
+            block = arr[y:y1].astype(np.float32) + noise
+            arr[y:y1] = np.clip(block, 0.0, 255.0).round().astype(np.uint8)
+        out = Image.fromarray(arr, mode="RGB")
+    return out
+
+
+def _run_tiled(rgb, rgb_arr, alpha, alpha_floor, alpha_ceil, use_ai_mask, tile, pad,
+               index, total, profile, model, native, device, use_half, mirror, progress, check):
+    import numpy as np
+    from PIL import Image
+    h, w = rgb_arr.shape[:2]
+    result_arr = np.empty((h * native, w * native, 3), dtype=np.uint8)
+    ai_mask_arr = np.empty((h * native, w * native), dtype=np.uint8) if use_ai_mask else None
+    alpha_arr = np.asarray(alpha) if use_ai_mask else None
+    inv_area = 1.0 / max(1, w * h)
+    for y in range(0, h, tile):
+        y1 = min(y + tile, h)
+        top = max(0, y - pad)
+        bottom = min(h, y1 + pad)
+        iy0, iy1 = (y - top) * native, (y1 - top) * native
+        oy0, oy1 = y * native, y1 * native
+        for x in range(0, w, tile):
+            check()
+            x1 = min(x + tile, w)
+            left = max(0, x - pad)
+            right = min(w, x1 + pad)
+            ix0, ix1 = (x - left) * native, (x1 - left) * native
+            ox0, ox1 = x * native, x1 * native
+            patch_arr = rgb_arr[top:bottom, left:right]
+            if ai_mask_arr is not None:
+                m_slice = alpha_arr[top:bottom, left:right]
+                low = int(m_slice.min())
+                high = int(m_slice.max())
+                if high == 0:
+                    inner_rgb = rgb.crop((x, y, x1, y1)).resize(((x1 - x) * native, (y1 - y) * native),
+                                                                Image.Resampling.BILINEAR)
+                    result_arr[oy0:oy1, ox0:ox1] = np.asarray(inner_rgb)
+                    ai_mask_arr[oy0:oy1, ox0:ox1] = 0
+                elif low == high:
+                    pixels = infer_patch(patch_arr, profile, model, device, use_half, mirror)
+                    result_arr[oy0:oy1, ox0:ox1] = pixels[iy0:iy1, ix0:ix1]
+                    ai_mask_arr[oy0:oy1, ox0:ox1] = low
+                else:
+                    crop_box = (left, top, right, bottom)
+                    rgb_tile, mask_tile = _infer_dual_bg_tile(
+                        patch_arr, alpha.crop(crop_box), alpha_floor.crop(crop_box), alpha_ceil.crop(crop_box),
+                        (iy0, iy1, ix0, ix1), rgb.crop((x, y, x1, y1)),
+                        profile, model, device, use_half, mirror, native, check,
+                    )
+                    result_arr[oy0:oy1, ox0:ox1] = rgb_tile
+                    ai_mask_arr[oy0:oy1, ox0:ox1] = mask_tile
+            else:
+                pixels = infer_patch(patch_arr, profile, model, device, use_half, mirror)
+                result_arr[oy0:oy1, ox0:ox1] = pixels[iy0:iy1, ix0:ix1]
+            progress(int(100 * (index + (y * w + x1 * (y1 - y)) * inv_area) / total))
+    return Image.fromarray(result_arr), (Image.fromarray(ai_mask_arr) if ai_mask_arr is not None else None)
+
+
+def _tiled_with_retry(rgb, alpha, use_ai_mask, options, profile, model, native, device,
+                      use_half, index, total, progress, check, colorizer_active):
+    import numpy as np
+    w, h = rgb.size
+    alpha_floor = alpha_ceil = None
+    if use_ai_mask:
+        from PIL import ImageFilter
+        alpha_floor = alpha.filter(ImageFilter.MinFilter(3))
+        alpha_ceil = alpha.filter(ImageFilter.MaxFilter(3))
+    pad = options.padding
+    if options.auto_tile:
+        tile = choose_auto_tile(profile, device, w, h, pad, use_half, options.mirror)
+        tile_idx = TILE_SIZES.index(tile) if tile in TILE_SIZES else 0
     else:
-        with Image.open(source) as raw:
-            if getattr(raw, "n_frames", 1) > 1:
-                raise ValueError(f"{source.name}: select a still image.")
-            frame = ImageOps.exif_transpose(raw).convert("RGBA")
+        tile = options.tile
+        tile_idx = 0
+    rgb_arr = np.asarray(rgb)
+    while True:
+        try:
+            return _run_tiled(
+                rgb, rgb_arr, alpha, alpha_floor, alpha_ceil, use_ai_mask, tile, pad,
+                index, total, profile, model, native, device, use_half, options.mirror, progress, check,
+            )
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            if options.auto_tile and _is_oom_error(exc) and tile_idx > 0:
+                if not colorizer_active:
+                    _evict_colorizer_cache()
+                _clear_cuda_cache()
+                tile_idx -= 1
+                tile = TILE_SIZES[tile_idx]
+                continue
+            raise
+
+
+def _process_frame(frame, is_raw, profile, model, native, scale, target_size, fmt_out, device,
+                   use_half, resize_filter, frame_progress, check, face_enhance, face_model,
+                   face_strength, face_fidelity, tree, dejpeg, options, colorizer, color_strength,
+                   bg_bundle, post, roi=None, color_hints=None):
+    from PIL import Image, ImageChops, ImageFilter
+    crop_box = None
+    if roi is not None:
+        fw, fh = frame.size
+        rx0 = max(0, min(fw - 1, int(roi[0])))
+        ry0 = max(0, min(fh - 1, int(roi[1])))
+        rx1 = max(rx0 + 1, min(fw, int(roi[2])))
+        ry1 = max(ry0 + 1, min(fh, int(roi[3])))
+        crop_box = (rx0, ry0, rx1, ry1)
+        frame = frame.crop(crop_box)
     w, h = frame.size
     rgb = frame.convert("RGB")
     alpha = frame.getchannel("A")
     minimum, maximum = alpha.getextrema()
     if minimum < 255 and maximum > 0:
         rgb = extend_edge_colors(rgb, alpha)
-    if tree and source.suffix.lower() not in RAW_EXT:
+    if tree and not is_raw:
         from studio_raw import denoise_rendered
         rgb = denoise_rendered(rgb, device, check)
-    result = Image.new("RGB", (w * native, h * native))
-    ai_mask = (Image.new("L", result.size) if options.alpha_mode == "Use selected AI model"
-               and minimum != maximum else None)
-    alpha_floor = alpha_ceil = None
-    if ai_mask is not None:
-        from PIL import ImageFilter
-        alpha_floor = alpha.filter(ImageFilter.MinFilter(3))
-        alpha_ceil = alpha.filter(ImageFilter.MaxFilter(3))
-    tile = options.tile
-    pad = options.padding
-    for y in range(0, h, tile):
-        for x in range(0, w, tile):
-            check()
-            x1, y1 = min(x + tile, w), min(y + tile, h)
-            left, top = max(0, x - pad), max(0, y - pad)
-            crop_box = (left, top, min(w, x1 + pad), min(h, y1 + pad))
-            patch = rgb.crop(crop_box)
-            iy0, iy1 = (y - top) * native, (y1 - top) * native
-            ix0, ix1 = (x - left) * native, (x1 - left) * native
-            box = (x * native, y * native, x1 * native, y1 * native)
-            if ai_mask is not None:
-                mask_patch = alpha.crop(crop_box)
-                low, high = mask_patch.getextrema()
-                if high == 0:
-                    inner_rgb = rgb.crop((x, y, x1, y1)).resize(((x1 - x) * native, (y1 - y) * native),
-                                                                Image.Resampling.BILINEAR)
-                    result.paste(inner_rgb, (x * native, y * native))
-                    ai_mask.paste(0, box)
-                elif low == high:
-                    pixels = infer_patch(patch, profile, model, device, use_half, options.mirror)
-                    result.paste(Image.fromarray(pixels[iy0:iy1, ix0:ix1]), (x * native, y * native))
-                    ai_mask.paste(low, box)
-                else:
-                    rgb_tile, mask_tile = _infer_dual_bg_tile(
-                        patch, mask_patch, alpha_floor.crop(crop_box), alpha_ceil.crop(crop_box),
-                        (iy0, iy1, ix0, ix1), rgb.crop((x, y, x1, y1)),
-                        profile, model, device, use_half, options.mirror, native, check,
-                    )
-                    result.paste(Image.fromarray(rgb_tile), (x * native, y * native))
-                    ai_mask.paste(Image.fromarray(mask_tile), box)
-            else:
-                pixels = infer_patch(patch, profile, model, device, use_half, options.mirror)
-                result.paste(Image.fromarray(pixels[iy0:iy1, ix0:ix1]), (x * native, y * native))
-            progress(int(100 * (index + (y*w + x1*(y1-y))/(w*h)) / total))
-    size = (w * scale, h * scale)
+    if dejpeg:
+        from studio_dejpeg import clean_jpeg
+        check()
+        rgb = clean_jpeg(rgb, device, check)
+    size = target_size.resolve(w, h, scale) if target_size is not None else (w * scale, h * scale)
+    eff_scale = max(size[0] / float(max(1, w)), size[1] / float(max(1, h)))
+    second_pass = (native > 1 and eff_scale >= native * 1.75
+                   and max(w * native, h * native) <= 2048)
+    use_ai_mask = options.alpha_mode == "Use selected AI model" and minimum != maximum
+
+    if second_pass:
+        p1_prog = lambda p: frame_progress(int(p * 0.35))
+        p2_prog = lambda p: frame_progress(35 + int(p * 0.65))
+        mid_rgb, mid_mask = _tiled_with_retry(
+            rgb, alpha, use_ai_mask, options, profile, model, native, device, use_half,
+            0, 1, p1_prog, check, colorizer is not None,
+        )
+        mid_alpha = mid_mask if mid_mask is not None else alpha.resize(mid_rgb.size, Image.Resampling.BICUBIC)
+        result, ai_mask = _tiled_with_retry(
+            mid_rgb, mid_alpha, use_ai_mask, options, profile, model, native, device, use_half,
+            0, 1, p2_prog, check, colorizer is not None,
+        )
+    else:
+        result, ai_mask = _tiled_with_retry(
+            rgb, alpha, use_ai_mask, options, profile, model, native, device, use_half,
+            0, 1, frame_progress, check, colorizer is not None,
+        )
+
     if result.size != size:
         result = result.resize(size, resize_filter)
     if options.blend < 100 or options.preserve_chroma:
@@ -689,41 +1276,132 @@ def _enhance_one(source, index, total, profile, model, native, scale, fmt, devic
             _, cb, cr = reference.convert("YCbCr").split()
             result = Image.merge("YCbCr", (result.convert("YCbCr").getchannel("Y"), cb, cr)).convert("RGB")
         if options.blend < 100:
-            result = Image.blend(reference, result, options.blend / 100)
-    if face_enhance:
+            result = Image.blend(reference, result, options.blend / 100.0)
+    if face_enhance and face_strength > 0:
         from studio_faces import restore_faces
         check()
-        result = restore_faces(rgb, result, scale, device, check)
+        result = restore_faces(rgb, result, eff_scale, device, check,
+                               model_name=face_model, strength=face_strength, fidelity=face_fidelity)
     if colorizer is not None:
-        from studio_colorize import colorize_image
+        from studio_colorize import colorize_image, crop_hints_to_roi
         check()
+        active_hints = crop_hints_to_roi(color_hints, crop_box) if (color_hints and crop_box) else color_hints
         result = colorize_image(result, colorizer, color_strength,
-                                alpha if minimum < 255 else None, check)
+                                alpha if minimum < 255 else None, check,
+                                hints=active_hints, hint_space=(w, h))
+    if post is not None and post.is_active():
+        result = _apply_post(result, post, check)
+
+    mask = None
     if minimum < 255:
         if ai_mask is not None:
-            mask = _refine_ai_mask(ai_mask, alpha, size, scale)
+            mask = _refine_ai_mask(ai_mask, alpha, size, max(1, round(eff_scale)))
         elif options.alpha_mode == "Anti-aliased edges":
-            mask = antialias_mask(alpha, size, scale)
-        elif options.alpha_mode == "Smooth edges" and minimum != maximum and scale > 1:
-            from PIL import ImageFilter
-            mask = alpha.resize(size, Image.Resampling.BICUBIC).filter(ImageFilter.GaussianBlur(0.45 * scale))
+            mask = antialias_mask(alpha, size, max(1, round(eff_scale)))
+        elif options.alpha_mode == "Smooth edges" and minimum != maximum and eff_scale > 1:
+            mask = alpha.resize(size, Image.Resampling.BICUBIC).filter(ImageFilter.GaussianBlur(0.45 * eff_scale))
         else:
             mask = alpha.resize(size, Image.Resampling.LANCZOS)
+    if bg_bundle is not None:
+        from studio_bgremove import predict_mask
+        check()
+        bg_mask = predict_mask(result, bg_bundle, check)
+        mask = bg_mask if mask is None else ImageChops.darker(mask, bg_mask)
+    if mask is not None:
         result.putalpha(mask)
-        if fmt in ("JPEG", "BMP", "PPM"):
+        if fmt_out in ("JPEG", "BMP", "PPM"):
             background = Image.new("RGB", size, "white")
             background.paste(result, mask=result.getchannel("A"))
             result = background
+    return result
+
+
+def _enhance_one(source, index, total, profile, model, native, scale, fmt, device, use_half,
+                 resize_filter, folder, progress, check, completed, face_enhance, tree, options,
+                 encoding, colorizer=None, color_strength=1.0, face_model=DEFAULT_FACE_MODEL,
+                 face_strength=1.0, face_fidelity=0.5, dejpeg=False, bg_bundle=None,
+                 target_size=None, post=None, export_options=None, roi=None, color_hints=None):
+    from PIL import Image, ImageOps, ImageSequence
+    exp = export_options or ExportOptions()
+    is_raw = source.suffix.lower() in RAW_EXT
+    metadata = {}
+    frames_in = []
+    durations = []
+    loop = 0
+    animated = False
+
+    if is_raw:
+        from studio_raw import decode
+        frames_in.append(decode(source, tree, device, check).convert("RGBA"))
+    else:
+        with Image.open(source) as raw:
+            n_frames = getattr(raw, "n_frames", 1)
+            if n_frames > 1:
+                animated = True
+                default_dur = int(raw.info.get("duration", 100) or 100)
+                loop = int(raw.info.get("loop", 0) or 0)
+                for fr in ImageSequence.Iterator(raw):
+                    check()
+                    durations.append(int(fr.info.get("duration", default_dur) or default_dur))
+                    frames_in.append(fr.convert("RGBA"))
+            else:
+                frames_in.append(ImageOps.exif_transpose(raw).convert("RGBA"))
+            if exp.preserve_metadata:
+                metadata = _extract_metadata(raw)
+
+    fmt_out = fmt
+    if animated and fmt not in ("GIF", "WebP", "PNG"):
+        fmt_out = "GIF" if source.suffix.lower() == ".gif" else "WebP"
+
+    frames_out = []
+    n_tot = len(frames_in)
+    for fi, frame in enumerate(frames_in):
+        check()
+        def fprog(pct, _fi=fi):
+            overall = (index + (_fi + pct / 100.0) / n_tot) / total
+            progress(min(99, int(100 * overall)))
+        frames_out.append(_process_frame(
+            frame, is_raw, profile, model, native, scale, target_size, fmt_out, device,
+            use_half, resize_filter, fprog, check, face_enhance, face_model,
+            face_strength, face_fidelity, tree, dejpeg, options, colorizer, color_strength,
+            bg_bundle, post, roi=roi, color_hints=color_hints,
+        ))
     check()
     folder.mkdir(parents=True, exist_ok=True)
-    base = source.stem + "_" + MODELS[profile][0] + f"_{scale}x" + ("_color" if colorizer is not None else "")
-    ext = FORMATS[fmt]
+    first = frames_out[0]
+    scale_lbl = target_size.label(scale) if target_size is not None else f"{scale}x"
+    base = format_export_stem(
+        exp.naming_pattern,
+        name=source.stem,
+        model=MODELS[profile][0],
+        scale_label=scale_lbl,
+        width=first.width,
+        height=first.height,
+        fmt=fmt_out,
+        colorized=colorizer is not None,
+        bg_removed=bg_bundle is not None,
+        roi=roi is not None,
+    )
+    ext = FORMATS[fmt_out]
     with NamedTemporaryFile(dir=folder, delete=False) as tmp:
         stage = Path(tmp.name)
     try:
-        presets = ENCODING.get(fmt, {})
-        kwargs = presets[encoding or next(iter(presets))] if presets else {}
-        result.save(stage, format=fmt.upper(), **kwargs)
+        presets = ENCODING.get(fmt_out, {})
+        kwargs = dict(presets[encoding] if (encoding and encoding in presets)
+                      else (presets[next(iter(presets))] if presets else {}))
+        if exp.preserve_metadata and metadata and fmt_out in ("PNG", "JPEG", "WebP", "TIFF", "AVIF"):
+            if "icc_profile" in metadata:
+                kwargs["icc_profile"] = metadata["icc_profile"]
+            if "exif" in metadata:
+                kwargs["exif"] = metadata["exif"]
+        if animated and len(frames_out) > 1:
+            save_kw = dict(kwargs, save_all=True, append_images=frames_out[1:],
+                           duration=durations, loop=loop)
+            if fmt_out == "GIF":
+                save_kw["disposal"] = 2
+            first.save(stage, format=fmt_out.upper(), **save_kw)
+        else:
+            first.save(stage, format=fmt_out.upper(), **kwargs)
         check()
         number = 1
         while True:
@@ -734,7 +1412,8 @@ def _enhance_one(source, index, total, profile, model, native, scale, fmt, devic
                 break
             except FileExistsError:
                 number += 1
-        write_large_preview(result, path)
+        write_large_preview(first.copy() if first.width * first.height > 32_000_000 else first, path)
+        progress(int(100 * (index + 1) / total))
         completed(source, path)
     finally:
         stage.unlink(missing_ok=True)
@@ -743,7 +1422,10 @@ def _enhance_one(source, index, total, profile, model, native, scale, fmt, devic
 def enhance(files, profile, scale, fmt, device, folder, progress, check, completed,
             denoise=1.0, face_enhance=False, tree=False, options=ModelOptions(),
             encoding=None, on_item=None, on_error=None,
-            colorize=False, colorize_model=DEFAULT_COLORIZER, color_strength=1.0):
+            colorize=False, colorize_model=DEFAULT_COLORIZER, color_strength=1.0,
+            face_model=DEFAULT_FACE_MODEL, face_strength=1.0, face_fidelity=0.5,
+            dejpeg=False, bg_remove=False, bg_model=DEFAULT_BG_MODEL,
+            target_size=None, post=None, export_options=None, roi=None, color_hints=None):
     files = list(files)
     if not files:
         return
@@ -751,28 +1433,36 @@ def enhance(files, profile, scale, fmt, device, folder, progress, check, complet
     from PIL import Image
     if device == "Auto" and profile in CV_MODELS:
         device = "OpenCL" if opencl_gpu() else "CPU"
-    if device == "Auto" and profile == ILLUSTRATION:
+    if device == "Auto" and (profile == ILLUSTRATION or (profile in CUSTOM_MODELS and CUSTOM_MODELS[profile].suffix.lower() == ".onnx")):
         import onnxruntime as ort
         if "CUDAExecutionProvider" not in ort.get_available_providers():
             device = "CPU"
     if device == "Auto":
         device = "CUDA" if torch.cuda.is_available() else "CPU"
-    model = load_model(profile, checkpoint(profile), device.lower(), denoise, options.threads)
-    colorizer = None
+    want_colorize = bool(colorize and color_strength > 0)
+    if not want_colorize:
+        _evict_colorizer_cache()
+    if not bg_remove:
+        mod = sys.modules.get("studio_bgremove")
+        if mod is not None:
+            mod.clear_cache()
+    if not dejpeg:
+        mod = sys.modules.get("studio_dejpeg")
+        if mod is not None:
+            mod.clear_cache()
+    if not (face_enhance and face_strength > 0):
+        mod = sys.modules.get("studio_faces")
+        if mod is not None:
+            mod.clear_cache()
+    use_half = options.half and device == "CUDA" and supports_cuda_half(profile)
+    model = _get_cached_model(profile, checkpoint(profile), device, denoise, options.threads, use_half)
+    native = native_scale(profile)
+    colorizer = _get_cached_colorizer(colorize_model, device, options.threads) if want_colorize else None
+    bg_bundle = None
+    if bg_remove:
+        from studio_bgremove import load_bg_model
+        bg_bundle = load_bg_model(bg_model, device, options.threads)
     try:
-        if colorize and color_strength > 0:
-            from studio_colorize import load_colorizer
-            colorizer = load_colorizer(colorize_model, device, options.threads)
-        native = CV_MODELS[profile][1] if profile in CV_MODELS else 4
-        if profile in RRDB_MODELS:
-            native = RRDB_MODELS[profile][1]
-        if profile == ILLUSTRATION:
-            native = 2
-        if profile in JANAI_V3:
-            native = JANAI_V3[profile][1]
-        use_half = options.half and device == "CUDA" and supports_cuda_half(profile)
-        if use_half:
-            model.half()
         resize_filter = Image.Resampling[options.resample]
         total = len(files)
         for index, source in enumerate(files):
@@ -782,7 +1472,10 @@ def enhance(files, profile, scale, fmt, device, folder, progress, check, complet
             try:
                 _enhance_one(source, index, total, profile, model, native, scale, fmt, device,
                              use_half, resize_filter, folder, progress, check, completed,
-                             face_enhance, tree, options, encoding, colorizer, color_strength)
+                             face_enhance, tree, options, encoding, colorizer, color_strength,
+                             face_model=face_model, face_strength=face_strength, face_fidelity=face_fidelity,
+                             dejpeg=dejpeg, bg_bundle=bg_bundle, target_size=target_size,
+                             post=post, export_options=export_options, roi=roi, color_hints=color_hints)
             except InterruptedError:
                 raise
             except Exception as exc:
@@ -792,7 +1485,5 @@ def enhance(files, profile, scale, fmt, device, folder, progress, check, complet
                     continue
                 raise
     finally:
-        del colorizer
-        del model
         if device == "CUDA" and torch.cuda.is_available():
             torch.cuda.empty_cache()

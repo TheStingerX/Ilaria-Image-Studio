@@ -1,5 +1,5 @@
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QLabel, QSpinBox
-from studio_options import ModelOptions
+from studio_options import ModelOptions, TILE_SIZES
 
 
 class ModelDialog(QDialog):
@@ -18,8 +18,16 @@ class ModelDialog(QDialog):
             layout.addRow(title, box)
             return box
 
-        self.tile = choice("Tile size (px)", (64,96,128,160,256,384), options.tile)
-        self.tile.setToolTip("Smaller tiles reduce peak inference memory.")
+        self.auto_tile = QCheckBox("Automatic tile size")
+        self.auto_tile.setChecked(options.auto_tile)
+        self.auto_tile.setToolTip("Automatically pick a tile size from available GPU VRAM (or system RAM) and step down if memory runs low.")
+        layout.addRow(self.auto_tile)
+        self.tile = choice("Tile size (px)", TILE_SIZES, options.tile)
+        self.tile.setToolTip("Smaller tiles reduce peak inference memory; larger tiles (up to 1024 px) are faster on high-VRAM GPUs.")
+        def tile_state():
+            self.tile.setEnabled(not self.auto_tile.isChecked())
+        self.auto_tile.toggled.connect(tile_state)
+        tile_state()
         self.padding = choice("Tile context (px)", (16,24,40,64), options.padding)
         self.padding.setToolTip("Extra pixels around each tile help avoid visible seams.")
         self.blend = QSpinBox()
@@ -29,11 +37,7 @@ class ModelDialog(QDialog):
         self.blend.setToolTip("100% uses the model output; 0% uses the resized input before face restoration.")
         layout.addRow("Model contribution", self.blend)
         self.resample = choice("Resize filter", ("LANCZOS","BICUBIC","BILINEAR","NEAREST"), options.resample)
-        self.resample.setToolTip("Used when resizing to a different scale or blending the input.")
-        def filter_state():
-            self.resample.setEnabled(resizes or self.blend.value() < 100)
-        self.blend.valueChanged.connect(filter_state)
-        filter_state()
+        self.resample.setToolTip("Used when resizing to a different scale, blending the input, or keeping source chroma.")
         self.alpha = choice("Alpha upscaling", ("Anti-aliased edges", "Lanczos", "Smooth edges", "Use selected AI model"),
                             options.alpha_mode)
         self.alpha.setToolTip("Anti-aliased edges removes stair-stepping and sharpens blurry cutout edges while preserving soft transparency. Smooth edges softens stair-steps; AI uses dual-background inference to align RGB and alpha cleanly.")
@@ -52,6 +56,11 @@ class ModelDialog(QDialog):
         self.chroma.setToolTip("Use the enhanced luminance with the resized input colors.")
         self.chroma.setChecked(options.preserve_chroma)
         layout.addRow(self.chroma)
+        def filter_state():
+            self.resample.setEnabled(resizes or self.blend.value() < 100 or self.chroma.isChecked())
+        self.blend.valueChanged.connect(filter_state)
+        self.chroma.toggled.connect(filter_state)
+        filter_state()
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -61,4 +70,4 @@ class ModelDialog(QDialog):
         return ModelOptions(int(self.tile.currentText()),int(self.padding.currentText()),self.blend.value(),
                             self.resample.currentText(),self.mirror.isChecked(),self.half.isChecked(),
                             int(self.threads.currentText()) if self.threads else 0,self.chroma.isChecked(),
-                            self.alpha.currentText())
+                            self.alpha.currentText(),self.auto_tile.isChecked())

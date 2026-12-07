@@ -1,9 +1,41 @@
 """Develop Bayer RAW files and optionally denoise their linear RGB data."""
 from pathlib import Path
 import sys
+import threading
 
 import numpy as np
 from PIL import Image
+
+_LOCK = threading.Lock()
+_TREENET_CACHE = (None, None)
+
+
+def clear_cache():
+    global _TREENET_CACHE
+    with _LOCK:
+        _TREENET_CACHE = (None, None)
+
+
+def _get_treenet(model_path, device):
+    global _TREENET_CACHE
+    key = (str(model_path), model_path.stat().st_mtime_ns, device)
+    with _LOCK:
+        if _TREENET_CACHE[0] == key and _TREENET_CACHE[1] is not None:
+            return _TREENET_CACHE[1]
+        _TREENET_CACHE = (None, None)
+    if device == "CUDA":
+        try:
+            import torch  # ensure bundled CUDA/cuDNN DLLs are loaded for ONNX Runtime
+        except ImportError:
+            pass
+    import onnxruntime as ort
+    providers = ["CPUExecutionProvider"]
+    if device == "CUDA" and "CUDAExecutionProvider" in ort.get_available_providers():
+        providers.insert(0, "CUDAExecutionProvider")
+    session = ort.InferenceSession(str(model_path), providers=providers)
+    with _LOCK:
+        _TREENET_CACHE = (key, session)
+    return session
 
 RAW_EXT = (".dng", ".nef", ".nrw", ".cr2", ".cr3", ".arw", ".orf", ".rw2", ".pef", ".raf")
 WEIGHT = "ShadowWeightedL1_24_deep_500.onnx"
@@ -58,7 +90,6 @@ def to_display(linear, check):
 
 
 def denoise(linear, path, device, check):
-    import onnxruntime as ort
     iso = 0
     if path is not None:
         import exifread
@@ -67,11 +98,8 @@ def denoise(linear, path, device, check):
         tag = tags.get("EXIF ISOSpeedRatings") or tags.get("Image ISOSpeedRatings")
         iso = float(tag.values[0]) if tag and tag.values else 0
     cond = np.array([[min(iso, 65535)/6400]], np.float16)
-    providers = ["CPUExecutionProvider"]
-    if device == "CUDA" and "CUDAExecutionProvider" in ort.get_available_providers():
-        providers.insert(0, "CUDAExecutionProvider")
     model = Path(__file__).resolve().parent / "checkpoints" / WEIGHT
-    session = ort.InferenceSession(str(model), providers=providers)
+    session = _get_treenet(model, device)
     result = np.empty_like(linear)
     h, w = linear.shape[:2]
     # Each 192-pixel output tile sees 32 pixels of surrounding context.
